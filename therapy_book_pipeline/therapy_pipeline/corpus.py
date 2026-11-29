@@ -23,8 +23,9 @@ A rerun skips completed stages and completed annotation sessions. Invalid model
 JSON is retried with a repair instruction; failed raw responses are preserved
 under corpus_failures/. Provider cooldowns are persisted per run directory.
 
-Generation is sequential. batch_size controls progress grouping only; it does
-not increase API concurrency or reduce the number of requests.
+Records run sequentially by default. CORPUS_MAX_CONCURRENCY enables bounded
+record-level threads; stage calls within one record remain ordered so session
+annotations can use the participant state from earlier sessions.
 """
 
 from __future__ import annotations
@@ -34,6 +35,8 @@ import os
 import random
 import re
 import time
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -224,17 +227,27 @@ def _read_jsonl(path: Path):
     return rows
 
 
+_append_locks_guard = threading.Lock()
+_append_locks: dict[str, threading.Lock] = {}
+
+
 def _append(path: Path, row: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(row, ensure_ascii=False) + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
+    lock_key = str(path.resolve())
+    with _append_locks_guard:
+        lock = _append_locks.setdefault(lock_key, threading.Lock())
+    with lock:
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
 
 
 def _write_json_atomic(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
+    # A unique temporary file prevents concurrent workers from clobbering one
+    # another while persisting model cooldowns or manifests.
+    temp = path.with_suffix(path.suffix + f".{threading.get_ident()}.tmp")
     with temp.open("w", encoding="utf-8") as stream:
         json.dump(payload, stream, ensure_ascii=False, indent=2)
         stream.flush()
@@ -252,6 +265,37 @@ def _index_rows(rows: list[dict], key: str = "record_id") -> dict:
     return result
 
 
+def _balanced_seed_plan(seeds: list[dict], count: int) -> list[dict]:
+    """Deterministically round-robin across available modality/source buckets."""
+    buckets: dict[tuple[str, str], list[dict]] = {}
+    for seed in seeds:
+        refs = seed.get("source_refs", [])
+        source = str(refs[0]).split(":", 1)[0] if refs else "unknown_source"
+        modalities = seed.get("modality_relevance") or ["uncategorized"]
+        key = (str(modalities[0]), source)
+        buckets.setdefault(key, []).append(seed)
+    keys = sorted(buckets)
+    if not keys:
+        return []
+    cursors = {key: 0 for key in keys}
+    planned = []
+    while len(planned) < count:
+        added = False
+        for key in keys:
+            values = buckets[key]
+            if cursors[key] >= len(values):
+                cursors[key] = 0
+            if values:
+                planned.append(values[cursors[key]])
+                cursors[key] += 1
+                added = True
+                if len(planned) >= count:
+                    break
+        if not added:
+            break
+    return planned
+
+
 def _valid_blueprint(row: dict) -> bool:
     bp = row.get("blueprint") or {}
     client = bp.get("client") or {}
@@ -267,12 +311,73 @@ def _valid_blueprint(row: dict) -> bool:
 
 def _valid_conversation(row: dict) -> bool:
     sessions = row.get("sessions") or []
-    return (len(sessions) >= 3 and all(
-        isinstance(s.get("turns"), list) and len(s["turns"]) >= 8 and
-        all(t.get("speaker") in ("client", "therapist") and t.get("text")
+    is_v2 = str(row.get("schema_version", "1")).startswith("2")
+    minimum_sessions, minimum_turns = (3, 8) if is_v2 else (2, 4)
+    if not (len(sessions) >= minimum_sessions and all(
+        isinstance(s.get("turns"), list) and len(s["turns"]) >= minimum_turns and
+        all(t.get("speaker") in ("client", "therapist", "family_member", "caregiver") and t.get("text")
             for t in s["turns"])
         for s in sessions
-    ))
+    )):
+        return False
+    return not (is_v2 and any(_has_unproven_glucose_measurement(t.get("text", ""))
+                              for s in sessions for t in s.get("turns", [])))
+
+
+def _complete_turn_annotations(conversation: dict, annotations: list[dict]) -> bool:
+    """Require exactly one annotation per known turn, with matching participants."""
+    turns = [turn for session in conversation.get("sessions", [])
+             for turn in session.get("turns", [])]
+    expected = [turn.get("turn_id") for turn in turns]
+    actual = [item.get("turn_id") for item in annotations]
+    if not expected or any(not turn_id for turn_id in expected):
+        return False
+    if len(expected) != len(set(expected)) or len(actual) != len(expected):
+        return False
+    if set(actual) != set(expected):
+        return False
+    if str(conversation.get("schema_version", "1")).startswith("2"):
+        participant_by_turn = {turn["turn_id"]: turn.get("participant_id") for turn in turns}
+        if any(item.get("participant_id") != participant_by_turn.get(item.get("turn_id"))
+               for item in annotations):
+            return False
+    return True
+
+
+def _valid_annotation_part(conversation: dict, part: dict) -> bool:
+    try:
+        session_number = int(part.get("session_number", 0))
+    except (TypeError, ValueError):
+        return False
+    sessions = conversation.get("sessions", [])
+    if session_number < 1 or session_number > len(sessions):
+        return False
+    session = sessions[session_number - 1]
+    expected_turns = [turn.get("turn_id") for turn in session.get("turns", [])]
+    annotations = part.get("turn_annotations", [])
+    if (not expected_turns or any(not turn_id for turn_id in expected_turns)
+            or len(expected_turns) != len(set(expected_turns))
+            or len(annotations) != len(expected_turns)
+            or {item.get("turn_id") for item in annotations} != set(expected_turns)):
+        return False
+    if str(conversation.get("schema_version", "1")).startswith("2"):
+        participant_by_turn = {
+            turn["turn_id"]: turn.get("participant_id") for turn in session.get("turns", [])
+        }
+        if any(item.get("participant_id") != participant_by_turn.get(item.get("turn_id"))
+               for item in annotations):
+            return False
+        expected_participants = set(participant_by_turn.values())
+        state_participants = {item.get("participant_id") for item in
+                              part.get("participant_state_updates", [])}
+        if None in expected_participants or not expected_participants <= state_participants:
+            return False
+    return True
+
+
+def _has_unproven_glucose_measurement(text: str) -> bool:
+    """Require explicit provenance for numeric glucose values in dialogue."""
+    return bool(re.search(r"\b\d+(?:\.\d+)?\s*(?:mg\s*/\s*d[lL]|mmol\s*/\s*[lL])\b", text, re.I))
 
 
 # ---------------------------------------------------------------------------
@@ -379,26 +484,33 @@ def _is_transient_error(exc: Exception) -> bool:
     ))
 
 
-def _cooldown_path(output_dir: Path) -> Path:
-    return output_dir / "corpus_cooldown.json"
+def _cooldown_path(output_dir: Path, provider: str | None = None,
+                   model: str | None = None) -> Path:
+    if provider is None or model is None:
+        return output_dir / "corpus_cooldown.json"  # legacy single-provider marker
+    suffix = __import__("hashlib").sha1(f"{provider}|{model}".encode()).hexdigest()[:10]
+    return output_dir / f"corpus_cooldown_{provider}_{suffix}.json"
 
 
 def _save_cooldown(output_dir: Path, provider: str, model: str,
                    retry_at: datetime, reason: str) -> None:
-    _write_json_atomic(_cooldown_path(output_dir), {
+    _write_json_atomic(_cooldown_path(output_dir, provider, model), {
         "provider": provider, "model": model, "retry_at": _iso(retry_at),
         "reason": reason[:1500], "saved_at": _iso(_utc_now()),
     })
 
 
-def _clear_cooldown(output_dir: Path) -> None:
-    path = _cooldown_path(output_dir)
+def _clear_cooldown(output_dir: Path, provider: str, model: str) -> None:
+    path = _cooldown_path(output_dir, provider, model)
     if path.exists():
         path.unlink()
 
 
 def _check_persisted_cooldown(output_dir: Path, provider: str, model: str) -> None:
-    path = _cooldown_path(output_dir)
+    path = _cooldown_path(output_dir, provider, model)
+    legacy_path = _cooldown_path(output_dir)
+    if not path.exists():
+        path = legacy_path
     if not path.exists():
         return
     try:
@@ -411,7 +523,7 @@ def _check_persisted_cooldown(output_dir: Path, provider: str, model: str) -> No
         return
     retry_at = _parse_datetime(data.get("retry_at", ""))
     if retry_at is None or retry_at <= _utc_now():
-        _clear_cooldown(output_dir)
+        _clear_cooldown(output_dir, provider, model)
         return
     remaining = int((retry_at - _utc_now()).total_seconds())
     raise ProviderCooldownError(
@@ -476,12 +588,17 @@ class _RateScheduler:
         self.max_output = _int_setting(cfg, "max_output_tokens", "MAX_OUTPUT_TOKENS", 8192, 1)
         self.events: deque[tuple[float, int]] = deque()
         self.last_request = 0.0
+        self._lock = threading.Lock()
 
     @staticmethod
     def _estimate_tokens(text: str) -> int:
         return max(1, (len(text) + 2) // 3)
 
     def wait_turn(self, prompt: str, output_reservation: int | None = None) -> None:
+        with self._lock:
+            self._wait_turn_locked(prompt, output_reservation)
+
+    def _wait_turn_locked(self, prompt: str, output_reservation: int | None = None) -> None:
         now = time.monotonic()
         while self.events and now - self.events[0][0] >= 60:
             self.events.popleft()
@@ -505,7 +622,7 @@ class _RateScheduler:
             print(
                 f"[corpus] scheduler: waiting {wait_seconds:.1f}s "
                 f"(RPM={self.rpm or 'unset'}, TPM={self.tpm or 'unset'}, "
-                f"reserved≈{reservation})", flush=True
+                f"reserved~{reservation})", flush=True
             )
             time.sleep(wait_seconds + 0.05)
         now = time.monotonic()
@@ -515,7 +632,7 @@ class _RateScheduler:
         self.last_request = now
         if self.tpm > 0 and reservation > self.tpm:
             print(
-                f"[corpus] WARNING: request reservation ≈{reservation} exceeds "
+                f"[corpus] WARNING: request reservation ~{reservation} exceeds "
                 f"configured TPM={self.tpm}; reduce output tokens or split the task.",
                 flush=True
             )
@@ -853,8 +970,13 @@ def _call_ollama(prompt: str, cfg: dict, model: str) -> tuple[dict, str]:
     return _parse_model_json(raw, "ollama", diagnostic), raw
 
 
-def _call_model(prompt: str, cfg: dict, schema: dict) -> tuple[dict, str]:
+def _call_model(prompt: str, cfg: dict, schema: dict,
+                provider_override: str | None = None,
+                model_override: str | None = None) -> tuple[dict, str]:
     provider, model = _provider_and_model(cfg)
+    provider = provider_override or provider
+    if model_override:
+        model = model_override
     if provider in _OPENAI_COMPATIBLE:
         return _call_openai_compatible(prompt, cfg, model, provider)
     if provider == "gemini":
@@ -883,7 +1005,14 @@ def _save_failed_response(output_dir: Path, label: str, attempt: int,
 
 def _request(prompt: str, cfg: dict, schema: dict, label: str,
              output_dir: Path, scheduler: _RateScheduler, validator=None) -> dict:
-    provider, model = _provider_and_model(cfg)
+    stage = "blueprint" if "blueprint" in label.lower() else (
+        "dialogue" if "dialogue" in label.lower() else "annotation"
+    )
+    provider, model = _stage_provider_model(cfg, stage)
+    _validate_provider_configuration(cfg, provider)
+    _check_persisted_cooldown(output_dir, provider, model)
+    if isinstance(scheduler, dict):
+        scheduler = scheduler.setdefault((provider, model), _RateScheduler(cfg, provider, model))
     retries = _int_setting(cfg, "corpus_retries", "CORPUS_RETRIES", 5, 1)
     schema_text = json.dumps(schema, ensure_ascii=False)
     base_prompt = (
@@ -894,22 +1023,43 @@ def _request(prompt: str, cfg: dict, schema: dict, label: str,
     last_error = None
 
     for attempt in range(1, retries + 1):
+        wait_started = time.monotonic()
         scheduler.wait_turn(current_prompt)
+        scheduler_wait = time.monotonic() - wait_started
+        request_started = time.monotonic()
         try:
             print(f"  {label}: {provider.upper()} / {model} request {attempt}/{retries}",
                   flush=True)
-            data, _raw = _call_model(current_prompt, cfg, schema)
+            data, _raw = _call_model(current_prompt, cfg, schema, provider, model)
             if validator is not None and not validator(data):
                 raise ModelJSONError(
                     f"Valid JSON did not satisfy content requirements for {label}.",
                     json.dumps(data, ensure_ascii=False),
                 )
+            _append(output_dir / "generation_metrics.jsonl", {
+                "record_stage": label, "provider": provider, "model": model,
+                "attempt": attempt, "status": "success",
+                "request_seconds": round(time.monotonic() - request_started, 3),
+                "scheduler_wait_seconds": round(scheduler_wait, 3),
+                "estimated_input_tokens": max(1, len(current_prompt) // 3),
+                "estimated_output_tokens": max(1, len(json.dumps(data, ensure_ascii=False)) // 3),
+                "measured_tokens": None, "timestamp": _iso(_utc_now()),
+            })
             return data
         except (ProviderConfigurationError, ProviderQuotaExhaustedError,
                 ProviderCooldownError):
             raise
         except ModelJSONError as exc:
             last_error = exc
+            _append(output_dir / "generation_metrics.jsonl", {
+                "record_stage": label, "provider": provider, "model": model,
+                "attempt": attempt, "status": "invalid_or_incomplete_json",
+                "request_seconds": round(time.monotonic() - request_started, 3),
+                "scheduler_wait_seconds": round(scheduler_wait, 3),
+                "estimated_input_tokens": max(1, len(current_prompt) // 3),
+                "estimated_output_tokens": max(1, len(exc.raw) // 3),
+                "timestamp": _iso(_utc_now()),
+            })
             _save_failed_response(output_dir, label, attempt, exc.raw, str(exc))
             if attempt >= retries:
                 raise RuntimeError(
@@ -934,6 +1084,14 @@ def _request(prompt: str, cfg: dict, schema: dict, label: str,
             time.sleep(delay)
         except Exception as exc:
             last_error = exc
+            _append(output_dir / "generation_metrics.jsonl", {
+                "record_stage": label, "provider": provider, "model": model,
+                "attempt": attempt, "status": "provider_error", "error_type": type(exc).__name__,
+                "request_seconds": round(time.monotonic() - request_started, 3),
+                "scheduler_wait_seconds": round(scheduler_wait, 3),
+                "estimated_input_tokens": max(1, len(current_prompt) // 3),
+                "timestamp": _iso(_utc_now()),
+            })
             if _is_billing_exhaustion(exc) or _is_daily_quota_exhaustion(exc):
                 _handle_provider_error(exc, cfg, output_dir, provider, model, attempt)
             if attempt >= retries:
@@ -986,7 +1144,7 @@ CONVERSATION_SCHEMA = {
         "sessions": {"type": "ARRAY", "minItems": 3, "items": {"type": "OBJECT", "properties": {
             "session_number": {"type": "INTEGER"}, "goal": {"type": "STRING"},
             "turns": {"type": "ARRAY", "minItems": 8, "items": {"type": "OBJECT", "properties": {
-                "turn_id": {"type": "STRING"}, "speaker": {"type": "STRING", "enum": ["client", "therapist"]},
+                "turn_id": {"type": "STRING"}, "speaker": {"type": "STRING", "enum": ["client", "therapist", "family_member", "caregiver"]},
                 "text": {"type": "STRING"}, "emotional_state": {"type": "STRING"},
                 "belief_state": {"type": "STRING"}}, "required": ["turn_id", "speaker", "text", "emotional_state", "belief_state"]}},
             "ending_state": {"type": "STRING"}}, "required": ["session_number", "goal", "turns", "ending_state"]}},
@@ -999,7 +1157,8 @@ ANNOTATION_SCHEMA = {
     "type": "OBJECT",
     "properties": {
         "turn_annotations": {"type": "ARRAY", "minItems": 1, "items": {"type": "OBJECT", "properties": {
-            "turn_id": {"type": "STRING"}, "known_facts": {"type": "ARRAY", "items": {"type": "STRING"}},
+            "turn_id": {"type": "STRING"}, "participant_id": {"type": "STRING"},
+            "known_facts": {"type": "ARRAY", "items": {"type": "STRING"}},
             "hypotheses": {"type": "ARRAY", "items": {"type": "OBJECT"}},
             "supporting_evidence": {"type": "ARRAY", "items": {"type": "STRING"}},
             "contradictions": {"type": "ARRAY", "items": {"type": "STRING"}},
@@ -1008,16 +1167,27 @@ ANNOTATION_SCHEMA = {
             "therapist_decision": {"type": "STRING"}, "therapist_rationale": {"type": "STRING"},
             "intervention_consequence": {"type": "STRING"}, "emotional_change": {"type": "STRING"},
             "safety_flags": {"type": "ARRAY", "items": {"type": "STRING"}},
-        }, "required": ["turn_id", "known_facts", "hypotheses", "supporting_evidence", "contradictions",
+        }, "required": ["turn_id", "participant_id", "known_facts", "hypotheses", "supporting_evidence", "contradictions",
             "confidence", "uncertainty", "client_beliefs", "therapist_decision", "therapist_rationale",
             "intervention_consequence", "emotional_change", "safety_flags"]}},
         "session_summaries": {"type": "ARRAY", "minItems": 1, "items": {"type": "OBJECT"}},
+        "participant_state_updates": {"type": "ARRAY", "minItems": 1, "items": {"type": "OBJECT", "properties": {
+            "participant_id": {"type": "STRING"},
+            "beliefs": {"type": "ARRAY", "items": {"type": "STRING"}},
+            "emotional_state": {"type": "STRING"},
+            "behavioral_intentions": {"type": "ARRAY", "items": {"type": "STRING"}},
+            "knowledge_changes": {"type": "ARRAY", "items": {"type": "STRING"}},
+            "evidence_refs": {"type": "ARRAY", "items": {"type": "STRING"}},
+            "contradictions": {"type": "ARRAY", "items": {"type": "STRING"}},
+            "uncertainty": {"type": "STRING"},
+        }, "required": ["participant_id", "beliefs", "emotional_state", "behavioral_intentions",
+            "knowledge_changes", "evidence_refs", "contradictions", "uncertainty"]}},
     },
-    "required": ["turn_annotations", "session_summaries"],
+    "required": ["turn_annotations", "session_summaries", "participant_state_updates"],
 }
 
 
-def _blueprint_prompt(seed: dict, language: str) -> str:
+def _blueprint_prompt(seed: dict, language: str, glucose_scenario=None, medical_knowledge=None) -> str:
     return (
         "Create one original fictional counselling case blueprint in " + language +
         ". Return JSON matching the schema. Client profile must be internally "
@@ -1028,7 +1198,13 @@ def _blueprint_prompt(seed: dict, language: str) -> str:
         "safe, non-diagnostic framing. The client object must include pseudonym, age, "
         "occupation_or_role, cultural_and_family_context, relevant_history, and "
         "strengths_and_supports; do not leave them empty. Copy source_refs exactly "
-        "from the seed.\n" + json.dumps(seed, ensure_ascii=False)
+        "from the seed. Keep glucose as the central counselling topic. Do not interpret "
+        "readings, invent or state numeric glucose values or medical thresholds, diagnose, or recommend treatment changes. "
+        "Distinguish patient reports, fictional measurements, and sourced medical facts; "
+        "defer medical questions to a qualified professional.\n" + json.dumps({
+            "therapy_seed": seed, "glucose_scenario": glucose_scenario or {},
+            "verified_medical_knowledge": medical_knowledge or [],
+        }, ensure_ascii=False)
     )
 
 
@@ -1039,33 +1215,43 @@ def _conversation_prompt(blueprint: dict, language: str, length: str,
         f"Modality: {modality}; length profile: {length}. Return JSON with sessions, "
         "each having session_number, goal, turns array of {turn_id, speaker, text, "
         "emotional_state, belief_state}, and ending_state. Include 3-6 sessions, "
-        "at least 8 substantial dialogue turns in each session, varied turn counts, client agency, ruptures/misunderstandings, unresolved material, "
+        "at least 8 substantial dialogue turns in each session, varied turn counts, client agency, and, when suitable, one clearly identified family_member or caregiver voice. Include ruptures/misunderstandings and unresolved material, "
         "and intervention consequences. CBT uses collaborative formulation and careful "
         "experiments; person-centered uses empathic reflection and non-directivity. Do not "
         "claim clinical efficacy, avoid diagnosing, handle risk disclosures by prioritizing "
-        "immediate human safety assessment. Keep dialogue original, not copied from source.\n"
+        "immediate human safety assessment. Glucose must stay central to each session. Do not "
+        "invent or state numeric glucose values or thresholds, interpret fictional measurements as evidence, or advise treatment "
+        "changes. Refer medical questions to qualified clinicians. Preserve the supplied "
+        "glucose scenario metadata and source distinctions. Keep dialogue original, not copied from source.\n"
         + json.dumps(blueprint, ensure_ascii=False)
     )
 
 
 def _session_annotation_prompt(session: dict, blueprint: dict,
-                               language: str, session_number: int) -> str:
+                               language: str, session_number: int,
+                               previous_participant_states=None) -> str:
     return (
         f"Annotate ONLY session {session_number} of this fictional counselling case in "
-        f"{language}. Return a JSON object with turn_annotations and session_summaries. "
+        f"{language}. Return a JSON object with turn_annotations, session_summaries, and participant_state_updates. "
         "For every turn in this session, annotate: turn_id, known_facts, hypotheses "
         "(at least two competing interpretations where plausible), supporting_evidence "
         "(turn IDs), contradictions, confidence (0..1), uncertainty, client_beliefs, "
         "therapist_decision, therapist_rationale, intervention_consequence, emotional_change, "
         "and safety_flags. Distinguish stated, inferred, uncertain, and contradicted claims. "
-        "Do not invent turn IDs. Include exactly one session summary with session_number, "
+        "Do not invent turn IDs or participant IDs. Copy participant_id from the corresponding dialogue turn. "
+        "Include exactly one session summary with session_number, "
         "goal_progress, key_belief_changes, unresolved_issues, alliance_observations, "
         "risk_and_safety_notes. Keep the output concise enough to fit in one JSON response. "
+        "Also return one participant_state_update for each participant in the session, "
+        "including current beliefs, emotional_state, behavioral_intentions, knowledge_changes, "
+        "evidence_refs, contradictions, uncertainty. Compare with prior state and preserve "
+        "belief persistence/revision; do not erase history or promote hypotheses to facts. "
         "Do not treat hypotheses as facts.\n"
         + json.dumps({
             "blueprint": blueprint,
             "session": session,
             "session_number": session_number,
+            "previous_participant_states": previous_participant_states or [],
         }, ensure_ascii=False)
     )
 
@@ -1096,7 +1282,7 @@ def _make_run_directory(output_dir: Path, cfg: dict) -> Path:
 
 
 def _save_manifest(run_dir: Path, provider: str, model: str,
-                   target_count: int, languages: list[str]) -> None:
+                   target_count: int, languages: list[str], stage_routes=None) -> None:
     path = run_dir / "corpus_run_manifest.json"
     old = {}
     if path.exists():
@@ -1110,6 +1296,10 @@ def _save_manifest(run_dir: Path, provider: str, model: str,
         "updated_at": _iso(_utc_now()),
         "provider": provider,
         "model": model,
+        "generation_routes": {
+            stage: {"provider": route[0], "model": route[1]}
+            for stage, route in (stage_routes or {}).items()
+        },
         "target_count": target_count,
         "languages": languages,
         "record_id_pattern": "case_{1-based-index:08d}_{en|zh}",
@@ -1119,6 +1309,8 @@ def _save_manifest(run_dir: Path, provider: str, model: str,
             "conversations": len(_read_jsonl(run_dir / "conversations.jsonl")),
             "annotation_parts": len(_read_jsonl(run_dir / "annotation_parts.jsonl")),
             "annotations": len(_read_jsonl(run_dir / "conversation_annotations.jsonl")),
+            "inference_ledger_revisions": len(_read_jsonl(run_dir / "inference_ledger.jsonl")),
+            "participant_state_revisions": len(_read_jsonl(run_dir / "participant_state_ledger.jsonl")),
         },
     })
 
@@ -1128,6 +1320,28 @@ def _validate_provider_configuration(cfg: dict, provider: str) -> None:
         raise ProviderConfigurationError("Set GEMINI_API_KEY in .env.")
     if provider in _OPENAI_COMPATIBLE:
         _compatible_credentials(cfg, provider)
+
+
+def _stage_provider_model(cfg: dict, stage: str) -> tuple[str, str]:
+    """Resolve a stage route using stage overrides, then the configured default."""
+    base_provider, base_model = _provider_and_model(cfg)
+    provider = str(os.getenv(f"CORPUS_{stage.upper()}_PROVIDER") or base_provider).strip().lower()
+    if provider not in ("gemini", "ollama") and provider not in _OPENAI_COMPATIBLE:
+        raise ProviderConfigurationError(f"Unsupported {stage} provider: {provider}")
+    model = str(os.getenv(f"CORPUS_{stage.upper()}_MODEL") or "").strip()
+    if not model:
+        if provider == base_provider:
+            model = base_model
+        elif provider == "gemini":
+            model = str(_setting(cfg, "gemini_model", "GEMINI_MODEL", "")).strip()
+        elif provider == "ollama":
+            model = str(_setting(cfg, "ollama_model", "OLLAMA_MODEL", "")).strip()
+        else:
+            spec = _OPENAI_COMPATIBLE[provider]
+            model = str(_setting(cfg, spec["model_cfg"], spec["model"], "")).strip()
+    if not model:
+        raise ProviderConfigurationError(f"Configure CORPUS_{stage.upper()}_MODEL for {provider} stage routing")
+    return provider, model
 
 
 # ---------------------------------------------------------------------------
@@ -1148,6 +1362,12 @@ def generate_corpus(output_dir: Path, cfg: dict, count: int,
 
     provider, model = _provider_and_model(cfg)
     _validate_provider_configuration(cfg, provider)
+    stage_routes = {
+        stage: _stage_provider_model(cfg, stage)
+        for stage in ("blueprint", "dialogue", "annotation")
+    }
+    for routed_provider, _routed_model in stage_routes.values():
+        _validate_provider_configuration(cfg, routed_provider)
     run_dir = _make_run_directory(output_dir, cfg)
     _check_persisted_cooldown(run_dir, provider, model)
 
@@ -1161,12 +1381,16 @@ def generate_corpus(output_dir: Path, cfg: dict, count: int,
             f"scenario_seeds.json is empty or missing in {output_dir}. "
             "Run ingest, extract, and build first."
         )
+    from .glucose_domain import SCHEMA_VERSION, make_glucose_scenario, load_verified_knowledge, load_taxonomy
+    verified_medical_knowledge = load_verified_knowledge(output_dir / "glucose_knowledge.json")
+    glucose_taxonomy = load_taxonomy(output_dir / "glucose_scenario_taxonomy.json")
 
     paths = {
         key: run_dir / f"{key}.jsonl"
         for key in (
             "scenario_blueprints", "conversations",
-            "annotation_parts", "conversation_annotations",
+            "annotation_parts", "conversation_annotations", "inference_ledger",
+            "participant_state_ledger",
         )
     }
     records = {key: _read_jsonl(path) for key, path in paths.items()}
@@ -1176,27 +1400,46 @@ def generate_corpus(output_dir: Path, cfg: dict, count: int,
     records["scenario_blueprints"] = [r for r in records["scenario_blueprints"] if _valid_blueprint(r)]
     records["conversations"] = [r for r in records["conversations"] if _valid_conversation(r)]
     valid_ids = {r["record_id"] for r in records["conversations"]}
+    conversation_by_id = {r["record_id"]: r for r in records["conversations"]}
     records["annotation_parts"] = [r for r in records["annotation_parts"]
-                                   if r.get("record_id") in valid_ids and r.get("turn_annotations")]
+                                   if r.get("record_id") in valid_ids and r.get("turn_annotations")
+                                   and r.get("participant_state_updates")
+                                   and _valid_annotation_part(
+                                       conversation_by_id[r["record_id"]], r)]
     records["conversation_annotations"] = [r for r in records["conversation_annotations"]
-                                           if r.get("record_id") in valid_ids and r.get("turn_annotations")]
-    indexes = {key: _index_rows(rows) for key, rows in records.items()}
+                                           if r.get("record_id") in valid_ids and r.get("turn_annotations")
+                                           and r.get("participant_state_updates")
+                                           and _complete_turn_annotations(
+                                               conversation_by_id[r["record_id"]],
+                                               r["turn_annotations"])]
+    indexes = {key: _index_rows(rows, "part_id" if key == "annotation_parts" else "record_id")
+               for key, rows in records.items()}
+    from .inference_ledger import ledger_rows
+    from .inference_ledger import participant_state_rows
+    ledger_entries = _read_jsonl(paths["inference_ledger"])
+    ledger_event_ids = {row.get("ledger_event_id") for row in ledger_entries}
+    participant_states = _read_jsonl(paths["participant_state_ledger"])
+    state_event_ids = {row.get("state_event_id") for row in participant_states}
 
     # count means the final desired corpus size. Existing record IDs are retained.
     queue = []
+    seed_plan = _balanced_seed_plan(seeds, count)
     for i in range(count):
-        seed = seeds[i % len(seeds)]
+        seed = seed_plan[i]
         language = languages[i % len(languages)]
         suffix = "en" if language.lower().startswith("english") else "zh"
         queue.append((f"case_{i + 1:08d}_{suffix}", seed, language, i))
 
-    _save_manifest(run_dir, provider, model, count, languages)
-    scheduler = _RateScheduler(cfg, provider, model)
+    _save_manifest(run_dir, provider, model, count, languages, stage_routes)
+    scheduler = {}
     print(
         f"[corpus] provider={provider} model={model} | run_dir={run_dir} | "
         f"target={count} | batch_size={batch_size}",
         flush=True,
     )
+    print("[corpus] routes: " + " | ".join(
+        f"{stage}={route[0]}/{route[1]}" for stage, route in stage_routes.items()
+    ), flush=True)
 
     for start in range(0, len(queue), batch_size):
         batch = queue[start:start + batch_size]
@@ -1205,26 +1448,34 @@ def generate_corpus(output_dir: Path, cfg: dict, count: int,
             f"{start + 1}-{start + len(batch)} of {count}", flush=True
         )
 
-        for record_id, seed, language, i in batch:
+        def process_record(record_id, seed, language, i):
+            record_started = time.monotonic()
             refs = seed.get("source_refs", [])
+            glucose_scenario = make_glucose_scenario(seed, i, glucose_taxonomy)
             blueprint_row = indexes["scenario_blueprints"].get(record_id)
 
             if not blueprint_row:
                 data = _request(
-                    _blueprint_prompt(seed, language), cfg, BLUEPRINT_SCHEMA,
+                    _blueprint_prompt(seed, language, glucose_scenario, verified_medical_knowledge), cfg, BLUEPRINT_SCHEMA,
                     record_id + " blueprint", run_dir, scheduler,
                 )
                 if not _valid_blueprint({"blueprint": data, "source_refs": refs}):
                     raise RuntimeError(f"{record_id}: model returned an incomplete blueprint; it was not checkpointed")
+                medical_refs = [item["knowledge_id"] for item in verified_medical_knowledge]
                 blueprint_row = {
                     "record_id": record_id,
+                    "schema_version": SCHEMA_VERSION,
                     "language": language,
                     "modality": (seed.get("modality_relevance") or ["cross_modality"])[0],
                     "blueprint": data,
+                    "glucose_scenario": glucose_scenario,
+                    "verified_medical_knowledge": verified_medical_knowledge,
                     "source_refs": refs,
+                    "medical_source_refs": medical_refs,
                     "is_synthetic": True,
-                    "generation_provider": provider,
-                    "generation_model": model,
+                    "generation_provider": stage_routes["blueprint"][0],
+                    "generation_model": stage_routes["blueprint"][1],
+                    "generation_stage": "blueprint",
                 }
                 _append(paths["scenario_blueprints"], blueprint_row)
                 indexes["scenario_blueprints"][record_id] = blueprint_row
@@ -1235,26 +1486,46 @@ def generate_corpus(output_dir: Path, cfg: dict, count: int,
                 lengths = ["short", "medium", "long"]
                 data = _request(
                     _conversation_prompt(
-                        blueprint_row["blueprint"], language,
+                        {"blueprint": blueprint_row["blueprint"], "glucose_scenario": blueprint_row.get("glucose_scenario", glucose_scenario),
+                         "verified_medical_knowledge": blueprint_row.get("verified_medical_knowledge", [])}, language,
                         lengths[i % len(lengths)], modality,
                     ),
                     cfg, CONVERSATION_SCHEMA, record_id + " dialogue",
                     run_dir, scheduler,
                 )
                 sessions = data.get("sessions", [])
-                if not _valid_conversation({"sessions": sessions}):
+                if not _valid_conversation({"schema_version": SCHEMA_VERSION, "sessions": sessions}):
                     # Retain the blueprint and let resume retry dialogue. Never
                     # checkpoint schema-shaped empty session objects.
                     raise RuntimeError(f"{record_id}: incomplete dialogue response; blueprint checkpoint preserved. Rerun to retry dialogue.")
+                participant_map = {}
+                for session_number, session in enumerate(sessions, 1):
+                    session.setdefault("session_id", f"{record_id}::session_{session_number:03d}")
+                    for turn_number, turn in enumerate(session.get("turns", []), 1):
+                        speaker = str(turn.get("speaker", "")).strip().lower()
+                        participant_id = participant_map.setdefault(
+                            speaker, f"{record_id}::participant::{speaker or 'unknown'}"
+                        )
+                        turn.setdefault("turn_id", f"{session['session_id']}::turn_{turn_number:03d}")
+                        turn["participant_id"] = participant_id
                 conversation_row = {
                     "record_id": record_id,
+                    "schema_version": SCHEMA_VERSION,
                     "language": language,
                     "modality": modality,
+                    "participants": [
+                        {"participant_id": pid, "role": role, "display_name": role.title()}
+                        for role, pid in participant_map.items()
+                    ],
                     "sessions": sessions,
+                    "glucose_scenario": blueprint_row.get("glucose_scenario", glucose_scenario),
+                    "verified_medical_knowledge": blueprint_row.get("verified_medical_knowledge", []),
                     "source_refs": refs,
+                    "medical_source_refs": blueprint_row.get("medical_source_refs", []),
                     "is_synthetic": True,
-                    "generation_provider": provider,
-                    "generation_model": model,
+                    "generation_provider": stage_routes["dialogue"][0],
+                    "generation_model": stage_routes["dialogue"][1],
+                    "generation_stage": "dialogue",
                 }
                 _append(paths["conversations"], conversation_row)
                 indexes["conversations"][record_id] = conversation_row
@@ -1262,37 +1533,119 @@ def generate_corpus(output_dir: Path, cfg: dict, count: int,
             # Annotation checkpoint granularity is one session. A quota interruption
             # during session N does not require re-annotating sessions 1..N-1.
             existing_parts = indexes["annotation_parts"]
+
+            # Backfill participant IDs for conversations created under the older schema
+            _pmap = {}
+            for _s_no, _sess in enumerate(conversation_row.get("sessions", []), 1):
+                _sess.setdefault("session_id", f"{record_id}::session_{_s_no:03d}")
+                for _t_no, _turn in enumerate(_sess.get("turns", []), 1):
+                    if not _turn.get("participant_id"):
+                        _spk = str(_turn.get("speaker", "")).strip().lower()
+                        _turn["participant_id"] = _pmap.setdefault(
+                            _spk, f"{record_id}::participant::{_spk or 'unknown'}")
+            if not conversation_row.get("participants"):
+                conversation_row["participants"] = [
+                    {"participant_id": pid, "role": role, "display_name": role.title()}
+                    for role, pid in _pmap.items()
+                ]
+
+                
             sessions = conversation_row.get("sessions", [])
+            participant_by_turn = {
+                turn.get("turn_id"): turn.get("participant_id")
+                for current_session in sessions for turn in current_session.get("turns", [])
+            }
             for session_index, session in enumerate(sessions, 1):
                 part_id = f"{record_id}::session_{session_index:03d}"
+                prior_states = {}
+                for state in participant_states:
+                    if state.get("record_id") == record_id:
+                        prior_states[state.get("participant_id")] = state
                 if part_id in existing_parts:
                     continue
                 part_data = _request(
                     _session_annotation_prompt(
-                        session, blueprint_row["blueprint"], language, session_index
+                        session, blueprint_row["blueprint"], language, session_index,
+                        list(prior_states.values()),
                     ),
                     cfg, ANNOTATION_SCHEMA,
                     f"{record_id} session {session_index} annotations",
                     run_dir, scheduler,
                     validator=lambda result: (
                         len(result.get("turn_annotations", [])) == len(session.get("turns", []))
-                        and all(a.get("turn_id") for a in result.get("turn_annotations", []))
+                        and {a.get("turn_id") for a in result.get("turn_annotations", [])}
+                            == {t.get("turn_id") for t in session.get("turns", [])}
+                        and all(a.get("participant_id") == participant_by_turn.get(a.get("turn_id"))
+                                for a in result.get("turn_annotations", []))
                         and bool(result.get("session_summaries"))
+                        and {u.get("participant_id") for u in result.get("participant_state_updates", [])}
+                            == {t.get("participant_id") for t in session.get("turns", [])}
                     ),
                 )
                 part_row = {
                     "part_id": part_id,
+                    "schema_version": SCHEMA_VERSION,
                     "record_id": record_id,
                     "session_number": session_index,
                     "language": language,
                     "turn_annotations": part_data.get("turn_annotations", []),
                     "session_summaries": part_data.get("session_summaries", []),
+                    "participant_state_updates": part_data.get("participant_state_updates", []),
                     "source_refs": refs,
-                    "generation_provider": provider,
-                    "generation_model": model,
+                    "generation_provider": stage_routes["annotation"][0],
+                    "generation_model": stage_routes["annotation"][1],
+                    "generation_stage": "annotation",
                 }
                 _append(paths["annotation_parts"], part_row)
                 existing_parts[part_id] = part_row
+
+                state_rows = participant_state_rows(record_id, session_index,
+                    part_row["participant_state_updates"],
+                    [s for s in participant_states if s.get("record_id") == record_id])
+                for state_row in state_rows:
+                    state_row["state_event_id"] = (
+                        f"{state_row['state_id']}::session_{session_index:03d}"
+                        f"::revision_{len(state_row['revision_history']):03d}"
+                    )
+                    if state_row["state_event_id"] not in state_event_ids:
+                        _append(paths["participant_state_ledger"], state_row)
+                        participant_states.append(state_row)
+                        state_event_ids.add(state_row["state_event_id"])
+
+            # Backfill and extend the append-only inference ledger by session.
+            # This also recovers ledger entries if a prior run stopped after the
+            # annotation part was fsynced but before the ledger was written.
+            for part_id in sorted(k for k in existing_parts if k.startswith(record_id + "::session_")):
+                part = existing_parts[part_id]
+                session_no = int(part.get("session_number", 0))
+                if part.get("participant_state_updates") and not any(
+                    row.get("record_id") == record_id and row.get("session_number") == session_no
+                    for row in participant_states
+                ):
+                    state_rows = participant_state_rows(record_id, session_no,
+                        part["participant_state_updates"],
+                        [s for s in participant_states if s.get("record_id") == record_id])
+                    for state_row in state_rows:
+                        state_row["state_event_id"] = (
+                            f"{state_row['state_id']}::session_{session_no:03d}"
+                            f"::revision_{len(state_row['revision_history']):03d}"
+                        )
+                        if state_row["state_event_id"] not in state_event_ids:
+                            _append(paths["participant_state_ledger"], state_row)
+                            participant_states.append(state_row)
+                            state_event_ids.add(state_row["state_event_id"])
+                prior = [row for row in ledger_entries if row.get("record_id") == record_id]
+                new_rows = ledger_rows(record_id, int(part.get("session_number", 0)),
+                                       part.get("turn_annotations", []), prior)
+                for ledger_row in new_rows:
+                    ledger_row["ledger_event_id"] = (
+                        f"{ledger_row['inference_id']}::session_{ledger_row['last_updated_session']:03d}"
+                        f"::revision_{len(ledger_row['revision_history']):03d}"
+                    )
+                    if ledger_row["ledger_event_id"] not in ledger_event_ids:
+                        _append(paths["inference_ledger"], ledger_row)
+                        ledger_entries.append(ledger_row)
+                        ledger_event_ids.add(ledger_row["ledger_event_id"])
 
             # Merge only after every session annotation has been checkpointed.
             annotation_row = indexes["conversation_annotations"].get(record_id)
@@ -1309,6 +1662,7 @@ def generate_corpus(output_dir: Path, cfg: dict, count: int,
                     )
                 annotation_row = {
                     "record_id": record_id,
+                    "schema_version": SCHEMA_VERSION,
                     "language": language,
                     "turn_annotations": [
                         item for part in parts for item in part.get("turn_annotations", [])
@@ -1316,23 +1670,53 @@ def generate_corpus(output_dir: Path, cfg: dict, count: int,
                     "session_summaries": [
                         item for part in parts for item in part.get("session_summaries", [])
                     ],
+                    "participant_state_updates": [
+                        item for part in parts for item in part.get("participant_state_updates", [])
+                    ],
                     "source_refs": refs,
+                    "medical_source_refs": blueprint_row.get("medical_source_refs", []),
                     "is_synthetic": True,
-                    "generation_provider": provider,
-                    "generation_model": model,
+                    "generation_provider": "multi_stage",
+                    "generation_model": None,
+                    "generation_routes": {
+                        stage: {"provider": route[0], "model": route[1]}
+                        for stage, route in stage_routes.items()
+                    },
                     "annotation_granularity": "session",
                 }
                 _append(paths["conversation_annotations"], annotation_row)
                 indexes["conversation_annotations"][record_id] = annotation_row
 
-            print(
-                f"[corpus] {record_id} complete ({language}) via {provider}/{model}",
-                flush=True,
+            route_summary = ", ".join(
+                f"{stage}={route[0]}/{route[1]}" for stage, route in stage_routes.items()
             )
+            print(f"[corpus] {record_id} complete ({language}) [{route_summary}]", flush=True)
+            _append(run_dir / "generation_metrics.jsonl", {
+                "record_id": record_id, "record_stage": "record_total",
+                "provider": "multi_stage", "model": None,
+                "generation_routes": {
+                    stage: {"provider": route[0], "model": route[1]}
+                    for stage, route in stage_routes.items()
+                }, "status": "complete",
+                "record_seconds": round(time.monotonic() - record_started, 3),
+                "timestamp": _iso(_utc_now()),
+            })
 
-        _save_manifest(run_dir, provider, model, count, languages)
+        workers = _int_setting(cfg, "corpus_max_concurrency", "CORPUS_MAX_CONCURRENCY", 1, 1)
+        workers = min(workers, len(batch))
+        if workers == 1:
+            for record_args in batch:
+                process_record(*record_args)
+        else:
+            print(f"[corpus] running up to {workers} independent records concurrently", flush=True)
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="corpus-record") as pool:
+                futures = [pool.submit(process_record, *record_args) for record_args in batch]
+                for future in as_completed(futures):
+                    future.result()
 
-    _save_manifest(run_dir, provider, model, count, languages)
+        _save_manifest(run_dir, provider, model, count, languages, stage_routes)
+
+    _save_manifest(run_dir, provider, model, count, languages, stage_routes)
     print(
         "[corpus] generation finished. "
         f"blueprints={len(indexes['scenario_blueprints'])}, "
@@ -1355,6 +1739,7 @@ def validate_corpus(output_dir: Path):
     blueprints = _read_jsonl(output_dir / "scenario_blueprints.jsonl")
     conversations = _read_jsonl(output_dir / "conversations.jsonl")
     annotations = _read_jsonl(output_dir / "conversation_annotations.jsonl")
+    annotation_parts = _read_jsonl(output_dir / "annotation_parts.jsonl")
     errors = []
 
     maps = [
@@ -1362,6 +1747,16 @@ def validate_corpus(output_dir: Path):
         _index_rows(conversations),
         _index_rows(annotations),
     ]
+    part_index = _index_rows(annotation_parts, "part_id")
+    blueprint_ids, conversation_ids, annotation_ids = (set(index) for index in maps)
+    for record_id in sorted(conversation_ids - blueprint_ids):
+        errors.append(f"{record_id}: conversation has no blueprint checkpoint")
+    for record_id in sorted(annotation_ids - conversation_ids):
+        errors.append(f"{record_id}: annotations have no conversation")
+    for record_id, blueprint in maps[0].items():
+        if not _valid_blueprint(blueprint):
+            errors.append(f"{record_id}: invalid or incomplete blueprint")
+
     for record_id, blueprint in maps[0].items():
         conversation = maps[1].get(record_id)
         annotation = maps[2].get(record_id)
@@ -1371,26 +1766,153 @@ def validate_corpus(output_dir: Path):
             errors.append(f"{record_id}: missing conversation")
         else:
             sessions = conversation.get("sessions", [])
+            if not _valid_conversation(conversation):
+                errors.append(f"{record_id}: invalid or incomplete conversation")
+            if not conversation.get("source_refs"):
+                errors.append(f"{record_id}: conversation missing source refs")
             if len(sessions) < 2:
                 errors.append(f"{record_id}: fewer than two sessions")
+            all_turn_ids = [turn.get("turn_id") for session in sessions
+                            for turn in session.get("turns", [])]
+            if conversation.get("schema_version", "1") != "1":
+                if any(not turn_id for turn_id in all_turn_ids):
+                    errors.append(f"{record_id}: turn missing turn_id")
+                if len(all_turn_ids) != len(set(all_turn_ids)):
+                    errors.append(f"{record_id}: duplicate turn IDs")
             for session_index, session in enumerate(sessions, 1):
                 if not session.get("turns"):
                     errors.append(f"{record_id}: session {session_index} without turns")
+                if str(conversation.get("schema_version", "1")).startswith("2"):
+                    part_id = f"{record_id}::session_{session_index:03d}"
+                    part = part_index.get(part_id)
+                    if not part:
+                        errors.append(f"{record_id}: missing annotation part for session {session_index}")
+                    else:
+                        expected_session_turns = {turn.get("turn_id") for turn in session.get("turns", [])}
+                        actual_session_turns = {item.get("turn_id") for item in part.get("turn_annotations", [])}
+                        if expected_session_turns != actual_session_turns:
+                            errors.append(f"{record_id}: session {session_index} annotation coverage mismatch")
+                        state_ids = {item.get("participant_id") for item in
+                                     part.get("participant_state_updates", [])}
+                        session_participants = {turn.get("participant_id") for turn in session.get("turns", [])}
+                        if session_participants - state_ids:
+                            errors.append(f"{record_id}: session {session_index} missing participant state updates")
+                for turn in session.get("turns", []):
+                    if conversation.get("schema_version", "1") != "1" and not turn.get("participant_id"):
+                        errors.append(f"{record_id}: turn missing participant_id")
+            if annotation:
+                expected = {turn.get("turn_id") for s in sessions for turn in s.get("turns", [])}
+                actual = [item.get("turn_id") for item in annotation.get("turn_annotations", [])]
+                if expected and set(actual) != expected:
+                    errors.append(f"{record_id}: annotation turn coverage mismatch ({len(set(actual))}/{len(expected)})")
+                if len(actual) != len(set(actual)):
+                    errors.append(f"{record_id}: duplicate turn annotations")
+                if conversation.get("schema_version", "1") != "1":
+                    participant_by_turn = {
+                        turn.get("turn_id"): turn.get("participant_id")
+                        for session in sessions for turn in session.get("turns", [])
+                    }
+                    if any(item.get("participant_id") != participant_by_turn.get(item.get("turn_id"))
+                           for item in annotation.get("turn_annotations", [])):
+                        errors.append(f"{record_id}: annotation participant IDs do not match turns")
+                    expected_participants = {turn.get("participant_id") for session in sessions
+                                             for turn in session.get("turns", [])}
+                    state_participants = {item.get("participant_id") for item in
+                                          annotation.get("participant_state_updates", [])}
+                    if expected_participants - state_participants:
+                        errors.append(f"{record_id}: missing participant state updates")
+            glucose = conversation.get("glucose_scenario")
+            if glucose and (not glucose.get("primary_glucose_topic") or
+                            not glucose.get("medical_safety_constraints")):
+                errors.append(f"{record_id}: incomplete glucose scenario extension")
         if not annotation:
             errors.append(f"{record_id}: missing annotations")
         elif not annotation.get("turn_annotations"):
             errors.append(f"{record_id}: no turn annotations")
 
-    for name, rows in (
-        ("blueprints", blueprints),
-        ("conversations", conversations),
-        ("annotations", annotations),
-    ):
-        ids = [row.get("record_id") for row in rows]
-        if len(ids) != len(set(ids)):
-            errors.append(f"{name}: duplicate record_id values")
+    for record_id in sorted(blueprint_ids - conversation_ids):
+        errors.append(f"{record_id}: blueprint has no conversation")
 
     for issue in errors:
         print("ERROR:", issue)
-    print(f"Corpus validation: {len(errors)} error(s); {len(maps[1])} conversations")
+    ledger = _read_jsonl(output_dir / "inference_ledger.jsonl")
+    state_ledger = _read_jsonl(output_dir / "participant_state_ledger.jsonl")
+    known_turns = {
+        turn.get("turn_id") for row in conversations
+        for session in row.get("sessions", []) for turn in session.get("turns", [])
+    }
+    known_participants = {
+        p.get("participant_id") for row in conversations for p in row.get("participants", [])
+    }
+    for item in ledger:
+        if item.get("participant_id") not in known_participants:
+            errors.append(f"{item.get('record_id')}: inference ledger references unknown participant")
+        if any(ref not in known_turns for ref in item.get("evidence_refs", []) if ref.startswith("case_")):
+            errors.append(f"{item.get('record_id')}: inference ledger references unknown turn")
+    for item in state_ledger:
+        if item.get("participant_id") not in known_participants:
+            errors.append(f"{item.get('record_id')}: state ledger references unknown participant")
+    bad_ledger = [row for row in ledger if row.get("status") not in
+                  {"newly_observed", "unverified", "supported", "contradicted", "revised", "resolved", "unresolved"}]
+    if bad_ledger:
+        print(f"ERROR: {len(bad_ledger)} inference ledger rows have invalid status")
+        errors.extend(["inference ledger contains invalid status"])
+    print(f"Corpus validation: {len(errors)} error(s); {len(maps[1])} conversations; "
+          f"{len(ledger)} inference revisions; {len(state_ledger)} participant-state revisions")
     return not errors
+
+
+def audit_corpus(output_dir: Path) -> dict:
+    """Write descriptive, non-clinical corpus coverage and integrity metrics."""
+    output_dir = Path(output_dir)
+    blueprints = list(_index_rows(_read_jsonl(output_dir / "scenario_blueprints.jsonl")).values())
+    conversations = list(_index_rows(_read_jsonl(output_dir / "conversations.jsonl")).values())
+    annotations = list(_index_rows(_read_jsonl(output_dir / "conversation_annotations.jsonl")).values())
+    annotation_index = _index_rows(annotations)
+    lang, modality, topics, source_counts, session_counts = {}, {}, {}, {}, {}
+    records = {"total": len(conversations), "synthetic": 0, "with_source_refs": 0,
+               "with_glucose_metadata": 0, "with_medical_sources": 0}
+    turn_total = annotation_total = complete_records = 0
+    duplicate_hashes = {}
+    for row in conversations:
+        records["synthetic"] += bool(row.get("is_synthetic"))
+        records["with_source_refs"] += bool(row.get("source_refs"))
+        records["with_medical_sources"] += bool(row.get("medical_source_refs"))
+        glucose = row.get("glucose_scenario") or {}
+        records["with_glucose_metadata"] += bool(glucose)
+        topic = glucose.get("primary_glucose_topic", "legacy_or_missing")
+        topics[topic] = topics.get(topic, 0) + 1
+        language = row.get("language", "unknown")
+        lang[language] = lang.get(language, 0) + 1
+        modality_name = row.get("modality", "unknown")
+        modality[modality_name] = modality.get(modality_name, 0) + 1
+        for ref in row.get("source_refs", []):
+            source_counts[ref] = source_counts.get(ref, 0) + 1
+        sessions = row.get("sessions", [])
+        session_counts[str(len(sessions))] = session_counts.get(str(len(sessions)), 0) + 1
+        turn_ids = [t.get("turn_id") for s in sessions for t in s.get("turns", []) if t.get("turn_id")]
+        annotation = annotation_index.get(row.get("record_id"), {})
+        covered = {a.get("turn_id") for a in annotation.get("turn_annotations", []) if a.get("turn_id")}
+        turn_total += len(turn_ids)
+        annotation_total += len(covered & set(turn_ids))
+        if turn_ids and len(turn_ids) == len(set(turn_ids)) and set(turn_ids) <= covered:
+            complete_records += 1
+        canonical = json.dumps(row.get("sessions", []), sort_keys=True, ensure_ascii=False)
+        fingerprint = __import__("hashlib").sha256(canonical.encode("utf-8")).hexdigest()
+        duplicate_hashes[fingerprint] = duplicate_hashes.get(fingerprint, 0) + 1
+    duplicates = sum(count - 1 for count in duplicate_hashes.values() if count > 1)
+    report = {
+        "report_version": "1.0.0", "is_clinical_quality_assessment": False,
+        "records": records, "blueprints": len(blueprints), "annotations": len(annotations),
+        "language_distribution": lang, "modality_distribution": modality,
+        "glucose_topic_distribution": topics, "session_count_distribution": session_counts,
+        "source_reference_frequency": source_counts,
+        "turn_annotation_coverage": round(annotation_total / turn_total, 4) if turn_total else 0.0,
+        "records_with_complete_turn_annotations": complete_records,
+        "exact_duplicate_conversation_count": duplicates,
+        "interpretation": "Coverage and structural indicators only; not evidence of medical correctness, modality fidelity, realism, or clinical suitability.",
+    }
+    _write_json_atomic(output_dir / "corpus_quality_report.json", report)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    print(f"[corpus] audit written: {output_dir / 'corpus_quality_report.json'}")
+    return report

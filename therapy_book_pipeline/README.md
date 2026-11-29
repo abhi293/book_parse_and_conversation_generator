@@ -81,6 +81,22 @@ The file name is used to assign a default book tag. Include `beck`, `cognitive`,
 
 Copy `.env.example` to `.env`.
 
+Generation and extraction use the provider selected by `LLM_PROVIDER`. Supported
+choices include Gemini, Ollama, OpenAI, and configured OpenAI-compatible services
+(including OpenRouter, NVIDIA NIM, Groq, Together, Fireworks, DeepSeek, Mistral,
+Cerebras, xAI, Hugging Face, and a custom endpoint). Configure the matching model,
+credentials, and base URL in `.env`; do not commit `.env`.
+
+### Gemini API
+
+```text
+LLM_PROVIDER=gemini
+GEMINI_API_KEY=your_api_key
+GEMINI_MODEL=gemini-2.5-flash
+```
+
+Gemini access requires a Google AI API key and is subject to your account's quotas.
+
 ### OpenAI API
 
 Set:
@@ -132,17 +148,45 @@ For a quick test, set `MAX_CHUNKS_PER_RUN=5` in `.env` and run `extract`. Set it
 
 ## 4A. Generate a scalable bilingual conversation corpus
 
-Install the Gemini SDK with `pip install -r requirements.txt` and set `GEMINI_API_KEY`.
 After extraction/build has produced `scenario_seeds.json`, run:
 
 ```bash
 python main.py generate --count 1000 --batch-size 5
 python main.py validate-corpus
+python main.py audit-corpus
 ```
 
-The count is a deterministic planned corpus size, not a single API batch. Each record is generated in English or Simplified Chinese, alternating by default, and contains a fictional blueprint, a multi-session conversation, and per-turn inference annotations. Use `--languages English Simplified Chinese` to set the language mix. The three JSONL files are append-only checkpoints; rerunning the same count skips records whose stages already exist and continues incomplete records. Quota failures retry with exponential backoff configured by `CORPUS_RETRIES`, `QUOTA_BACKOFF_BASE`, and `QUOTA_BACKOFF_MAX`. Start with a small count and inspect quality/cost before scaling. Each record uses three Gemini calls, so 1,000 records means roughly 3,000 calls. Source refs trace the high-level seed; generated cases and dialogue are explicitly synthetic and are not book examples.
+The pipeline is organized into five stages:
 
-Outputs: `scenario_blueprints.jsonl`, `conversations.jsonl`, `conversation_annotations.jsonl`. `validate-corpus` checks stage coverage, traceability, multi-session structure, and annotations. Generated text requires expert review before research or training use.
+1. **Book knowledge:** `ingest`, `extract`, and `build` create traceable therapy strategies and scenario seeds from your books.
+2. **Scenario blueprint:** each seed is expanded into a fictional client profile, history, presenting problem, beliefs, and emotions.
+3. **Conversation:** the blueprint becomes an original, multi-session counselling dialogue. Record lengths rotate across short, medium, and long profiles.
+4. **Inference annotation:** every session receives turn-level interpretations and evidence plus participant-state updates. Hypotheses are recorded as unverified; they are not asserted facts.
+5. **Validation and audit:** structural checks and a descriptive coverage report are produced by the commands above.
+
+The count is the desired record ID range, not a single API batch or an increment. English and Simplified Chinese alternate by default; `--languages English Simplified Chinese` selects the language pool/order. Resume checkpoints are written after each blueprint, conversation, and annotated session. A rerun continues missing stages and retains completed ones. Invalid or duplicate annotation checkpoints are no longer treated as complete; rerunning can repair them by appending corrected rows while preserving the earlier rows. Quota failures retry with backoff and may create a provider/model-specific cooldown. `--batch-size` groups progress and caps how many records are queued per group; it does not reduce API calls. `CORPUS_MAX_CONCURRENCY` sets the maximum concurrent records (default 1). Provider-aware pacing is shared per provider/model within this process, and JSONL appends are locked and fsynced. Sessions within one record run in order so each annotation can use prior participant state. Concurrency is opt-in and may hit provider quotas. A typical record needs two creation calls plus one annotation call per session (usually 3–6 sessions), or about 5–8 calls before retries. Source references link to the seed; the generated clients/dialogue are synthetic and are not examples copied from the books.
+
+Optional stage routing is configured with `CORPUS_BLUEPRINT_PROVIDER` / `CORPUS_BLUEPRINT_MODEL`, `CORPUS_DIALOGUE_PROVIDER` / `CORPUS_DIALOGUE_MODEL`, and `CORPUS_ANNOTATION_PROVIDER` / `CORPUS_ANNOTATION_MODEL`. Blank values inherit `LLM_PROVIDER` and its model. This allows different models/providers by stage, provided credentials and rate limits are configured for each. Actual routes are recorded in `corpus_run_manifest.json`, stage checkpoint rows, and request metrics.
+
+Outputs: `scenario_blueprints.jsonl`, `conversations.jsonl`, `annotation_parts.jsonl`, `conversation_annotations.jsonl`, `inference_ledger.jsonl`, `participant_state_ledger.jsonl`, and `generation_metrics.jsonl`. `validate-corpus` checks stage shape and coverage, source references, turn/participant links, glucose extension structure, and inference/state ledger references/status. Schema version 2 adds glucose scenario metadata and stable participant/turn IDs while keeping the core dialogue fields. Seed planning round-robins over available source-file/modality buckets; it cannot create coverage absent from `scenario_seeds.json`.
+
+The glucose topic taxonomy can be extended with a JSON array of topic strings in `output/glucose_scenario_taxonomy.json`; see `output_example/glucose_scenario_taxonomy.example.json`. Scenario glucose data is explicitly fictional and carries no clinical reading, interpretation, threshold, diagnosis, or treatment advice. `output/glucose_knowledge.json` is an optional medical context registry. Only `verified` entries with source, date, verifier, population, and limitations are sent to generation. Start from `output_example/glucose_knowledge.example.json`; a qualified curator must check each claim and citation before marking it verified. The dialogue numeric-unit guard catches common explicit glucose units; it is a narrow automated check, not a complete safety or medical review. Have qualified reviewers assess generated material before research or model training.
+
+`generation_metrics.jsonl` records request latency, scheduler wait, retry outcome, provider/model, and rough token estimates. Token counts are estimated from character length unless a provider supplies integrated usage; they are not billing totals. `inference_ledger.jsonl` appends hypothesis revisions across sessions. `participant_state_ledger.jsonl` keeps per-participant belief, emotion, intention, knowledge, evidence, contradiction, and uncertainty snapshots with revision history. Each session prompt receives the prior state for that record. Provider-native batch APIs are not implemented; configured providers use the standard request path. Concurrency/checkpoint locks are process-local, so do not run multiple generation processes against the same output directory concurrently.
+
+`audit-corpus` writes `corpus_quality_report.json` with language, modality, glucose-topic, source-reference and session-count distributions, exact duplicate count, and annotation coverage. This report is descriptive QA only; it does not establish clinical correctness, modality fidelity, realism, or therapeutic quality.
+
+### Resume, isolated runs, and migration
+
+The default `CORPUS_RUN_MODE=resume` writes/resumes in `OUTPUT_DIR`. `--count` describes the planned record ID range; increasing it extends a run. Lowering it does not delete higher-numbered checkpoints already present. To start an isolated run, set `CORPUS_RUN_MODE=new` and a unique `CORPUS_RUN_ID`; files go to `OUTPUT_DIR/corpus_runs/<run-id>/`. Validate/audit that run directory directly by calling the Python functions, or temporarily point `OUTPUT_DIR` at the run directory before using CLI validation.
+
+Legacy JSONL files can be copied with stable session/turn/participant IDs into a separate, empty folder. This does not edit the originals:
+
+```bash
+python main.py migrate-corpus --destination output/migrated_legacy
+```
+
+Migration adds IDs and version metadata; it does not regenerate content, add missing annotations, or certify old records as schema-v2/clinically valid.
 
 ## 5. OCR settings
 

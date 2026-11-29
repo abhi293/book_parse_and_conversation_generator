@@ -20,6 +20,9 @@ def main():
     g.add_argument("--batch-size", type=int, default=5)
     g.add_argument("--languages", nargs="+", default=["English", "Simplified Chinese"])
     sub.add_parser("validate-corpus", help="Validate generated conversations and annotations")
+    sub.add_parser("audit-corpus", help="Write corpus coverage and annotation completeness report")
+    m = sub.add_parser("migrate-corpus", help="Copy legacy corpus files with stable IDs into a new directory")
+    m.add_argument("--destination", required=True, help="New or empty migration output directory")
     args = parser.parse_args()
     cfg = get_config()
     out = cfg["output_dir"]
@@ -49,6 +52,13 @@ def main():
     if args.command == "validate-corpus":
         from therapy_pipeline.corpus import validate_corpus
         if not validate_corpus(out): raise SystemExit(1)
+    if args.command == "audit-corpus":
+        from therapy_pipeline.corpus import audit_corpus
+        audit_corpus(out)
+    if args.command == "migrate-corpus":
+        from therapy_pipeline.migration import migrate_corpus
+        report = migrate_corpus(out, Path(args.destination))
+        print(report)
 
 if __name__ == "__main__":
     main()

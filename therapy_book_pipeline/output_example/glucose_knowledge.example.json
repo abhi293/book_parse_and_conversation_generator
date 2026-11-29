@@ -1,0 +1,16 @@
+[
+  {
+    "knowledge_id": "source_section_concept_001",
+    "claim": "Curator-authored, narrowly scoped claim paraphrased from the cited source.",
+    "source_title": "Official guideline or peer-reviewed source title",
+    "source_url": "https://example.org/replace-with-source",
+    "source_identifier": "DOI, guideline section, or stable document identifier",
+    "source_section": "Section or page locator",
+    "source_date": "YYYY-MM-DD",
+    "retrieved_at": "YYYY-MM-DD",
+    "verification_status": "pending_review",
+    "verified_by": "",
+    "applicable_population": "Population covered by the source",
+    "limitations": "Source limitations and exclusions"
+  }
+]
