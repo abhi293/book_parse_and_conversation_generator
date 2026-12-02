@@ -4,3 +4,4 @@ books/
 nvidia_testing.py
 Therapy_Book_Pipeline_Architecture_Report.*
 output/
+**/output/
