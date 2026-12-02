@@ -14,6 +14,8 @@ from therapy_pipeline.corpus import (
     _valid_conversation, audit_corpus, _balanced_seed_plan, _append,
     _read_jsonl, _request, _has_unproven_glucose_measurement,
     _complete_turn_annotations, _valid_annotation_part,
+    _upgrade_conversation_identity, _normalize_annotation_turns,
+    _upgrade_annotation_part_identity,
 )
 from therapy_pipeline.migration import migrate_corpus
 
@@ -170,6 +172,47 @@ class GlucoseDomainTests(unittest.TestCase):
             "participant_state_updates": [{"participant_id": "client"},
                                            {"participant_id": "therapist"}],
         }))
+
+    def test_legacy_conversation_identity_upgrade_and_alias_reconciliation(self):
+        legacy = {"sessions": [
+            {"turns": [{"turn_id": "t1", "speaker": "client", "text": "A"},
+                       {"turn_id": "t2", "speaker": "therapist", "text": "B"}]},
+            {"turns": [{"turn_id": "t1", "speaker": "client", "text": "C"},
+                       {"turn_id": "t2", "speaker": "therapist", "text": "D"}]},
+        ]}
+        upgraded = _upgrade_conversation_identity(legacy, "case-legacy")
+        turns = [turn for session in upgraded["sessions"] for turn in session["turns"]]
+        self.assertEqual(len({turn["turn_id"] for turn in turns}), 4)
+        self.assertTrue(all(turn.get("participant_id") for turn in turns))
+        result = {"turn_annotations": [
+            {"turn_id": "t1", "participant_id": "wrong"},
+            {"turn_id": "t2", "participant_id": "wrong"},
+        ]}
+        self.assertTrue(_normalize_annotation_turns(result, upgraded["sessions"][0]))
+        self.assertEqual([item["turn_id"] for item in result["turn_annotations"]],
+                         [turn["turn_id"] for turn in upgraded["sessions"][0]["turns"]])
+        self.assertEqual([item["participant_id"] for item in result["turn_annotations"]],
+                         [turn["participant_id"] for turn in upgraded["sessions"][0]["turns"]])
+        old_part = {
+            "part_id": "case-legacy::session_001", "record_id": "case-legacy",
+            "session_number": 1,
+            "turn_annotations": [
+                {"turn_id": "1", "participant_id": "case-legacy::participant::client",
+                 "supporting_evidence": ["1"]},
+                {"turn_id": "2", "participant_id": "case-legacy::participant::therapist",
+                 "supporting_evidence": ["2"]},
+            ],
+            "session_summaries": [{"session_number": 1}],
+            "participant_state_updates": [
+                {"participant_id": "case-legacy::participant::client"},
+                {"participant_id": "case-legacy::participant::therapist"},
+            ],
+        }
+        repaired = _upgrade_annotation_part_identity(legacy, upgraded, old_part)
+        self.assertIsNotNone(repaired)
+        self.assertTrue(_valid_annotation_part(upgraded, repaired))
+        self.assertEqual(repaired["turn_annotations"][0]["supporting_evidence"],
+                         [upgraded["sessions"][0]["turns"][0]["turn_id"]])
 
     def test_migration_copies_and_adds_stable_ids_without_touching_source(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -58,9 +58,10 @@ class ProviderQuotaExhaustedError(RuntimeError):
 class ModelJSONError(RuntimeError):
     """A model returned content that could not be parsed as one JSON object."""
 
-    def __init__(self, message: str, raw: str = ""):
+    def __init__(self, message: str, raw: str = "", category: str = "invalid_json"):
         super().__init__(message)
         self.raw = raw
+        self.category = category
 
 
 # ---------------------------------------------------------------------------
@@ -322,6 +323,110 @@ def _valid_conversation(row: dict) -> bool:
         return False
     return not (is_v2 and any(_has_unproven_glucose_measurement(t.get("text", ""))
                               for s in sessions for t in s.get("turns", [])))
+
+
+def _upgrade_conversation_identity(row: dict, record_id: str) -> dict:
+    """Add stable session/turn/participant IDs to pre-identity conversation rows."""
+    upgraded = json.loads(json.dumps(row, ensure_ascii=False))
+    participants = {}
+    for session_number, session in enumerate(upgraded.get("sessions", []), 1):
+        session_id = f"{record_id}::session_{session_number:03d}"
+        session["session_id"] = session_id
+        for turn_number, turn in enumerate(session.get("turns", []), 1):
+            role = str(turn.get("speaker", "unknown")).strip().lower() or "unknown"
+            participants.setdefault(role, f"{record_id}::participant::{role}")
+            turn["turn_id"] = f"{session_id}::turn_{turn_number:03d}"
+            turn["participant_id"] = participants[role]
+
+    upgraded["participants"] = [
+        {"participant_id": participant_id, "role": role, "display_name": role.title()}
+        for role, participant_id in participants.items()
+    ]
+    if not upgraded.get("schema_version"):
+        upgraded["schema_version"] = "1.0.0"
+    return upgraded
+
+
+def _normalize_annotation_turns(result: dict, session: dict) -> bool:
+    """Map sequential local aliases (t1..tN) onto their corresponding session turns."""
+    turns = session.get("turns", [])
+    annotations = result.get("turn_annotations", [])
+    if len(annotations) != len(turns) or not turns:
+        return False
+    expected = [turn.get("turn_id") for turn in turns]
+    returned = [item.get("turn_id") for item in annotations]
+    aliases = [
+        [f"t{index}" for index in range(1, len(turns) + 1)],
+        [str(index) for index in range(1, len(turns) + 1)],
+        [f"turn_{index}" for index in range(1, len(turns) + 1)],
+    ]
+    if returned == expected:
+        pairs = zip(annotations, turns)
+    elif returned in aliases:
+        # Some models replace long IDs with conventional local turn labels.
+        # Only reconcile an exact, ordered, complete sequence; otherwise retry.
+        pairs = zip(annotations, turns)
+    else:
+        return False
+    for annotation, turn in pairs:
+        annotation["turn_id"] = turn["turn_id"]
+        annotation["participant_id"] = turn.get("participant_id")
+    return True
+
+
+def _upgrade_annotation_part_identity(old_conversation: dict,
+                                     new_conversation: dict,
+                                     part: dict) -> dict | None:
+    """Repair a complete legacy session annotation checkpoint without an API call."""
+    try:
+        session_number = int(part.get("session_number", 0))
+    except (TypeError, ValueError):
+        return None
+    index = session_number - 1
+    old_sessions = old_conversation.get("sessions", [])
+    new_sessions = new_conversation.get("sessions", [])
+    if index < 0 or index >= len(old_sessions) or index >= len(new_sessions):
+        return None
+    old_turns = old_sessions[index].get("turns", [])
+    new_turns = new_sessions[index].get("turns", [])
+    annotations = part.get("turn_annotations", [])
+    if not old_turns or len(old_turns) != len(new_turns) or len(annotations) != len(old_turns):
+        return None
+    old_ids = [turn.get("turn_id") for turn in old_turns]
+    returned_ids = [item.get("turn_id") for item in annotations]
+    local_aliases = (
+        [f"t{i}" for i in range(1, len(old_turns) + 1)],
+        [str(i) for i in range(1, len(old_turns) + 1)],
+        [f"turn_{i}" for i in range(1, len(old_turns) + 1)],
+    )
+    if returned_ids != old_ids and returned_ids not in local_aliases:
+        return None
+    if not part.get("session_summaries"):
+        return None
+    expected_participants = {turn.get("participant_id") for turn in new_turns}
+    state_updates = part.get("participant_state_updates", [])
+    if (None in expected_participants
+            or {item.get("participant_id") for item in state_updates} != expected_participants):
+        return None
+
+    upgraded = json.loads(json.dumps(part, ensure_ascii=False))
+    id_map = {}
+    for turn_index, (old, new) in enumerate(zip(old_turns, new_turns), 1):
+        id_map[old.get("turn_id")] = new.get("turn_id")
+        id_map[f"t{turn_index}"] = new.get("turn_id")
+        id_map[str(turn_index)] = new.get("turn_id")
+        id_map[f"turn_{turn_index}"] = new.get("turn_id")
+    for annotation, new_turn in zip(upgraded["turn_annotations"], new_turns):
+        annotation["turn_id"] = new_turn["turn_id"]
+        annotation["participant_id"] = new_turn["participant_id"]
+        for field in ("supporting_evidence", "evidence_refs"):
+            if isinstance(annotation.get(field), list):
+                annotation[field] = [id_map.get(value, value) for value in annotation[field]]
+    for state in upgraded.get("participant_state_updates", []):
+        if isinstance(state.get("evidence_refs"), list):
+            state["evidence_refs"] = [id_map.get(value, value) for value in state["evidence_refs"]]
+    upgraded["identity_migrated"] = True
+    return upgraded
 
 
 def _complete_turn_annotations(conversation: dict, annotations: list[dict]) -> bool:
@@ -1031,11 +1136,14 @@ def _request(prompt: str, cfg: dict, schema: dict, label: str,
             print(f"  {label}: {provider.upper()} / {model} request {attempt}/{retries}",
                   flush=True)
             data, _raw = _call_model(current_prompt, cfg, schema, provider, model)
-            if validator is not None and not validator(data):
-                raise ModelJSONError(
-                    f"Valid JSON did not satisfy content requirements for {label}.",
-                    json.dumps(data, ensure_ascii=False),
-                )
+            if validator is not None:
+                validation = validator(data)
+                if validation is not True:
+                    detail = validation if isinstance(validation, str) else "content requirements not met"
+                    raise ModelJSONError(
+                        f"Valid JSON failed content validation for {label}: {detail}.",
+                        json.dumps(data, ensure_ascii=False), "content_validation",
+                    )
             _append(output_dir / "generation_metrics.jsonl", {
                 "record_stage": label, "provider": provider, "model": model,
                 "attempt": attempt, "status": "success",
@@ -1053,7 +1161,9 @@ def _request(prompt: str, cfg: dict, schema: dict, label: str,
             last_error = exc
             _append(output_dir / "generation_metrics.jsonl", {
                 "record_stage": label, "provider": provider, "model": model,
-                "attempt": attempt, "status": "invalid_or_incomplete_json",
+                "attempt": attempt,
+                "status": ("content_validation_error" if exc.category == "content_validation"
+                           else "invalid_json"),
                 "request_seconds": round(time.monotonic() - request_started, 3),
                 "scheduler_wait_seconds": round(scheduler_wait, 3),
                 "estimated_input_tokens": max(1, len(current_prompt) // 3),
@@ -1063,21 +1173,27 @@ def _request(prompt: str, cfg: dict, schema: dict, label: str,
             _save_failed_response(output_dir, label, attempt, exc.raw, str(exc))
             if attempt >= retries:
                 raise RuntimeError(
-                    f"{provider}/{model} returned invalid JSON for {label} after "
+                    f"{provider}/{model} response failed the {exc.category.replace('_', ' ')} "
+                    f"check for {label} after "
                     f"{retries} attempts. Raw responses are in "
                     f"{output_dir / 'corpus_failures'}. Last error: {exc}"
                 ) from exc
-            # A focused repair instruction is more useful than blindly resending.
-            current_prompt = (
-                base_prompt
-                + "\n\nIMPORTANT JSON REPAIR RETRY: Your previous response was invalid JSON. "
-                  "Regenerate the complete object from the beginning. Ensure every string "
-                  "escapes internal quotation marks, every object/array is closed, all commas "
-                  "are valid, and the output is not truncated. Return JSON only."
+            # Use a repair instruction that matches the failure category.
+            repair = (
+                f"The previous response was valid JSON but failed validation: {exc}. "
+                "Regenerate the complete object. Follow the input IDs and required array "
+                "counts exactly; do not substitute short local turn IDs for supplied IDs. "
+                "Return JSON only."
+                if exc.category == "content_validation" else
+                "Your previous response was invalid JSON. Regenerate the complete object. "
+                "Escape internal quotation marks and close every object and array. "
+                "Return JSON only."
             )
+            current_prompt = base_prompt + "\n\nIMPORTANT REPAIR RETRY: " + repair
             delay = min(20.0, 2.0 * attempt) + random.uniform(0.0, 1.5)
             print(
-                f"  [{provider}/{model}] invalid JSON for {label}; saved raw response; "
+                f"  [{provider}/{model}] {exc.category.replace('_', ' ')} for {label}; "
+                f"saved raw response; "
                 f"retrying with stricter JSON instruction in {delay:.1f}s",
                 flush=True,
             )
@@ -1398,14 +1514,45 @@ def generate_corpus(output_dir: Path, cfg: dict, count: int,
     # Do not treat those placeholders as completed work; regenerate them and
     # append a better checkpoint (last row for each ID wins).
     records["scenario_blueprints"] = [r for r in records["scenario_blueprints"] if _valid_blueprint(r)]
-    records["conversations"] = [r for r in records["conversations"] if _valid_conversation(r)]
+    latest_conversations = _index_rows(
+        [r for r in records["conversations"] if _valid_conversation(r)]
+    )
+    records["conversations"] = []
+    identity_upgrades = 0
+    for record_id, old_row in latest_conversations.items():
+        upgraded_row = _upgrade_conversation_identity(old_row, record_id)
+        if upgraded_row != old_row:
+            # Append-only migration checkpoint: the previous JSONL row remains
+            # intact, while resume/validation use the last normalized row.
+            _append(paths["conversations"], upgraded_row)
+            identity_upgrades += 1
+        records["conversations"].append(upgraded_row)
+    if identity_upgrades:
+        print(f"[corpus] added stable session/turn/participant IDs to {identity_upgrades} legacy conversations",
+              flush=True)
     valid_ids = {r["record_id"] for r in records["conversations"]}
     conversation_by_id = {r["record_id"]: r for r in records["conversations"]}
-    records["annotation_parts"] = [r for r in records["annotation_parts"]
-                                   if r.get("record_id") in valid_ids and r.get("turn_annotations")
-                                   and r.get("participant_state_updates")
-                                   and _valid_annotation_part(
-                                       conversation_by_id[r["record_id"]], r)]
+    latest_parts = _index_rows(records["annotation_parts"], "part_id")
+    records["annotation_parts"] = []
+    migrated_parts = 0
+    for part in latest_parts.values():
+        record_id = part.get("record_id")
+        if record_id not in valid_ids:
+            continue
+        new_conversation = conversation_by_id[record_id]
+        if not _valid_annotation_part(new_conversation, part):
+            old_conversation = latest_conversations.get(record_id)
+            repaired = (_upgrade_annotation_part_identity(old_conversation, new_conversation, part)
+                        if old_conversation else None)
+            if repaired is None or not _valid_annotation_part(new_conversation, repaired):
+                continue
+            _append(paths["annotation_parts"], repaired)
+            part = repaired
+            migrated_parts += 1
+        records["annotation_parts"].append(part)
+    if migrated_parts:
+        print(f"[corpus] repaired {migrated_parts} complete legacy annotation checkpoints by stable turn ID mapping",
+              flush=True)
     records["conversation_annotations"] = [r for r in records["conversation_annotations"]
                                            if r.get("record_id") in valid_ids and r.get("turn_annotations")
                                            and r.get("participant_state_updates")
@@ -1534,27 +1681,7 @@ def generate_corpus(output_dir: Path, cfg: dict, count: int,
             # during session N does not require re-annotating sessions 1..N-1.
             existing_parts = indexes["annotation_parts"]
 
-            # Backfill participant IDs for conversations created under the older schema
-            _pmap = {}
-            for _s_no, _sess in enumerate(conversation_row.get("sessions", []), 1):
-                _sess.setdefault("session_id", f"{record_id}::session_{_s_no:03d}")
-                for _t_no, _turn in enumerate(_sess.get("turns", []), 1):
-                    if not _turn.get("participant_id"):
-                        _spk = str(_turn.get("speaker", "")).strip().lower()
-                        _turn["participant_id"] = _pmap.setdefault(
-                            _spk, f"{record_id}::participant::{_spk or 'unknown'}")
-            if not conversation_row.get("participants"):
-                conversation_row["participants"] = [
-                    {"participant_id": pid, "role": role, "display_name": role.title()}
-                    for role, pid in _pmap.items()
-                ]
-
-                
             sessions = conversation_row.get("sessions", [])
-            participant_by_turn = {
-                turn.get("turn_id"): turn.get("participant_id")
-                for current_session in sessions for turn in current_session.get("turns", [])
-            }
             for session_index, session in enumerate(sessions, 1):
                 part_id = f"{record_id}::session_{session_index:03d}"
                 prior_states = {}
@@ -1563,6 +1690,19 @@ def generate_corpus(output_dir: Path, cfg: dict, count: int,
                         prior_states[state.get("participant_id")] = state
                 if part_id in existing_parts:
                     continue
+
+                def valid_session_annotation(result):
+                    if not _normalize_annotation_turns(result, session):
+                        return "turn_annotations must cover each supplied turn exactly once in order"
+                    if not result.get("session_summaries"):
+                        return "session_summaries must contain at least one summary"
+                    expected_participants = {t.get("participant_id") for t in session.get("turns", [])}
+                    state_participants = {u.get("participant_id") for u in
+                                          result.get("participant_state_updates", [])}
+                    if state_participants != expected_participants:
+                        return "participant_state_updates must include each session participant exactly"
+                    return True
+
                 part_data = _request(
                     _session_annotation_prompt(
                         session, blueprint_row["blueprint"], language, session_index,
@@ -1571,16 +1711,7 @@ def generate_corpus(output_dir: Path, cfg: dict, count: int,
                     cfg, ANNOTATION_SCHEMA,
                     f"{record_id} session {session_index} annotations",
                     run_dir, scheduler,
-                    validator=lambda result: (
-                        len(result.get("turn_annotations", [])) == len(session.get("turns", []))
-                        and {a.get("turn_id") for a in result.get("turn_annotations", [])}
-                            == {t.get("turn_id") for t in session.get("turns", [])}
-                        and all(a.get("participant_id") == participant_by_turn.get(a.get("turn_id"))
-                                for a in result.get("turn_annotations", []))
-                        and bool(result.get("session_summaries"))
-                        and {u.get("participant_id") for u in result.get("participant_state_updates", [])}
-                            == {t.get("participant_id") for t in session.get("turns", [])}
-                    ),
+                    validator=valid_session_annotation,
                 )
                 part_row = {
                     "part_id": part_id,
