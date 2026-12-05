@@ -1,3 +1,5 @@
+# This is extract.py file
+
 import hashlib
 import json
 import random
@@ -16,7 +18,7 @@ from .models import ChunkExtraction
 # CONFIGURATION
 # ============================================================
 
-EXTRACTION_VERSION = "2.0-language-locked"
+EXTRACTION_VERSION = "2.1-source-modality-locked"
 DEFAULT_GEMINI_MIN_INTERVAL = 13.0
 DEFAULT_GEMINI_MAX_RETRIES = 3
 DEFAULT_GEMINI_MAX_SERVER_RETRY_WAIT = 300.0
@@ -502,7 +504,7 @@ def _gemini_client(cfg: dict):
     return genai.Client(
         api_key=api_key,
         http_options=types.HttpOptions(
-            api_version="v1beta",
+            api_version=get_cfg(cfg, "google_genai_api_version", "v1beta"),
             retry_options=types.HttpRetryOptions(attempts=1),
         ),
     )
@@ -642,6 +644,7 @@ def normalize_extraction(result, chunk: dict):
 
     default_modality = {
         "beck_cbt": "cbt_beck",
+        "rogers_pct": "person_centered_rogers",
         "rogers_client_centered": "person_centered_rogers",
     }.get(chunk.get("book"), "uncategorized")
 
@@ -656,6 +659,12 @@ def normalize_extraction(result, chunk: dict):
     for seed in seeds:
         seed.source_refs = list(dict.fromkeys((seed.source_refs or []) + [ref]))
         seed.language = source_language
+        # The registered source book is authoritative for single-modality
+        # extracts; model drift must not turn Rogers material into CBT seeds.
+        if default_modality in ("cbt_beck", "person_centered_rogers"):
+            seed.modality_relevance = [default_modality]
+        elif not seed.modality_relevance:
+            seed.modality_relevance = ["uncategorized"]
         if not seed.seed_id:
             seed.seed_id = normalize_id("seed", seed.title)
 
@@ -848,7 +857,9 @@ def run_extraction(chunks_path: Path, output_dir: Path, cfg: dict):
     print(f"Extractor version: {EXTRACTION_VERSION}")
 
     if provider == "gemini":
-        print("API version: v1beta")
+        print(
+            f"API version: "
+            f"{get_cfg(cfg, 'google_genai_api_version', 'v1beta')}")
         print(
             "Minimum request interval: "
             f"{get_cfg(cfg, 'gemini_min_request_interval', DEFAULT_GEMINI_MIN_INTERVAL)}s"

@@ -1,3 +1,5 @@
+# This is config.py 
+
 # import os
 # from pathlib import Path
 # from dotenv import load_dotenv
@@ -32,8 +34,15 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 
-# Load environment variables from .env
-load_dotenv()
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+ENV_FILE = PROJECT_ROOT / ".env"
+
+if not ENV_FILE.is_file():
+    raise FileNotFoundError(
+        f"Project .env file not found: {ENV_FILE}"
+    )
+
+load_dotenv(dotenv_path=ENV_FILE, override=True)
 
 
 def get_config():
@@ -99,7 +108,12 @@ def get_config():
 
         "gemini_model": os.getenv(
             "GEMINI_MODEL",
-            "gemini-2.5-flash"
+            "gemini-3.5-flash-lite"
+        ).strip(),
+
+        "google_genai_api_version": os.getenv(
+        "GOOGLE_GENAI_API_VERSION",
+        "v1beta"
         ).strip(),
 
         "corpus_retries": int(os.getenv("CORPUS_RETRIES", "5")),

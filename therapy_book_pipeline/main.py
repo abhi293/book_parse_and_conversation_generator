@@ -1,3 +1,5 @@
+# This is main.py file
+
 import argparse
 from pathlib import Path
 from therapy_pipeline.config import get_config
@@ -7,6 +9,7 @@ from therapy_pipeline.build import build_outputs
 from therapy_pipeline.validate import validate
 
 def main():
+    
     parser = argparse.ArgumentParser(description="Bilingual CBT/PCT book parsing and dataset pipeline")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("ingest", help="Extract PDF/EPUB/TXT text and create chunks")
@@ -19,6 +22,8 @@ def main():
     g.add_argument("--count", type=int, default=100, help="Total records to plan; resume skips completed records")
     g.add_argument("--batch-size", type=int, default=5)
     g.add_argument("--languages", nargs="+", default=["English", "Simplified Chinese"])
+    r = sub.add_parser("recover-corpus", help="Resume failed or pending corpus stages from checkpoints")
+    r.add_argument("--batch-size", type=int, default=5)
     sub.add_parser("validate-corpus", help="Validate generated conversations and annotations")
     sub.add_parser("audit-corpus", help="Write corpus coverage and annotation completeness report")
     m = sub.add_parser("migrate-corpus", help="Copy legacy corpus files with stable IDs into a new directory")
@@ -49,6 +54,11 @@ def main():
         if args.count < 1 or args.batch_size < 1:
             raise SystemExit("--count and --batch-size must be positive")
         generate_corpus(out, cfg, args.count, args.batch_size, args.languages)
+    if args.command == "recover-corpus":
+        from therapy_pipeline.corpus import recover_corpus
+        if args.batch_size < 1:
+            raise SystemExit("--batch-size must be positive")
+        recover_corpus(out, cfg, args.batch_size)
     if args.command == "validate-corpus":
         from therapy_pipeline.corpus import validate_corpus
         if not validate_corpus(out): raise SystemExit(1)
